@@ -29,27 +29,34 @@
 ##       dmatch_r - lower_r - higher_r + original
 ##     should be 0 if the two edit types act independently.
 ##
-## LIMIT OF THE CURRENT DESIGN: every network has the same number of edits
-## (K_EDITS), so within a kind there is ONE dose and the "slope" is a contrast
-## between three dose levels (negative net change, zero, positive net change).
-## It cannot tell you whether the response is LINEAR in the percentage. To test
-## that, generate networks with several different numbers of edits; this script
-## then picks them up automatically because it works from the manifest's
-## n_removed / n_added columns, and it draws the dose-response curve.
+## DOSES. generate_networks.R now makes several edit sizes (K_LEVELS) with
+## replicates at each, so within a kind there is a real dose-response. The script
+## fits, per kind, outcome change against the PERCENT OF THE ORIGINAL EDGES
+## EDITED (slope per 1 %, correlation, and a curvature test: does a quadratic
+## term improve on a straight line?), and the paired additivity check is made at
+## every dose. With a single dose per kind (the first 10-edit run, RUN_TAG = "")
+## the same code runs but the slope is only a contrast between three levels and
+## linearity cannot be judged; the figure captions say which case applies.
 ##
 ## Run from the repo root, after generate_networks.R and analyze_perturbations.R:
 ##   Rscript Perturbation/dose_response.R
-## Outputs in Perturbation/analysis_<modules>/dose_response/ :
-##   dose_response_by_kind.csv  dose_response_models.csv  additivity.csv
-##   dose_response.png  additivity.png
+## Outputs in Perturbation/analysis_<modules>_<RUN_TAG>/dose_response/ :
+##   dose_response_by_kind.csv (kind x dose)  dose_response_models.csv
+##   dose_response_kind_slopes.csv (slope, r, p and curvature p per kind)
+##   dose_response_correlations.csv  dose_response_tests.csv  additivity.csv
+##   dose_response.png (change against NET edge change, r and p per panel)
+##   dose_response_vs_edits.png (change against the number of edits, per kind)
+##   additivity.png (paired residual at every dose)
 ## -------------------------------------------------------------------------
 suppressMessages({library(ggplot2)})
 
 args <- commandArgs(trailingOnly = TRUE)
 tag <- "AS_C_E_M_RS"
-adir   <- if (length(args) >= 1) args[1] else file.path("Perturbation", paste0("analysis_", tag))
-ddir   <- if (length(args) >= 2) args[2] else file.path("Perturbation", paste0("design_", tag))
-tdir   <- if (length(args) >= 3) args[3] else file.path("Perturbation", paste0("topo_", tag))
+RUN_TAG <- "dose"        # must match generate_networks.R / analyze_perturbations.R; "" = plain folders
+sfx    <- if (nzchar(RUN_TAG)) paste0("_", RUN_TAG) else ""
+adir   <- if (length(args) >= 1) args[1] else file.path("Perturbation", paste0("analysis_", tag, sfx))
+ddir   <- if (length(args) >= 2) args[2] else file.path("Perturbation", paste0("design_", tag, sfx))
+tdir   <- if (length(args) >= 3) args[3] else file.path("Perturbation", paste0("topo_", tag, sfx))
 outdir <- file.path(adir, "dose_response"); dir.create(outdir, FALSE, TRUE)
 
 NET <- read.csv(file.path(adir, "perturbation_network_level.csv"), stringsAsFactors = FALSE)
@@ -95,18 +102,20 @@ NEW <- D[D$kind != "orig", ]
 
 ## ---- per kind: change and change per percent -----------------------------------------------------
 tci <- function(x) { x <- x[is.finite(x)]; n <- length(x); if (n < 2) return(c(NA, NA)); m <- mean(x); h <- qt(0.975, n - 1) * sd(x) / sqrt(n); c(m - h, m + h) }
-bk <- do.call(rbind, lapply(names(ALL), function(y) do.call(rbind, lapply(c("lower", "higher", "dmatch"), function(k) {
-  d <- NEW[NEW$kind == k, ]; dy <- d[[paste0("d_", y)]]
+combos <- unique(NEW[, c("kind", "k")]); combos <- combos[order(match(combos$kind, c("lower", "higher", "dmatch")), combos$k), ]
+bk <- do.call(rbind, lapply(names(ALL), function(y) do.call(rbind, lapply(seq_len(nrow(combos)), function(ci) {
+  k <- combos$kind[ci]; kk <- combos$k[ci]
+  d <- NEW[NEW$kind == k & NEW$k == kk, ]; dy <- d[[paste0("d_", y)]]
   perE <- if (all(d$pct_net_E == 0)) NA_real_ else dy / d$pct_net_E        # change per +1 % of the original edge count
   perB <- if (all(d$pct_net_B == 0)) NA_real_ else dy / d$pct_net_B
   perEd <- dy / d$pct_edit_E                                               # change per 1 % of edits (always defined)
-  ci <- tci(dy)
-  data.frame(outcome = y, kind = k, n = sum(is.finite(dy)), mean_change = mean(dy, na.rm = TRUE), sd_change = sd(dy, na.rm = TRUE),
-             ci_lo = ci[1], ci_hi = ci[2],
+  ci_ <- tci(dy)
+  data.frame(outcome = y, kind = k, k = kk, n = sum(is.finite(dy)), mean_change = mean(dy, na.rm = TRUE), sd_change = sd(dy, na.rm = TRUE),
+             ci_lo = ci_[1], ci_hi = ci_[2],
              mean_pct_change = mean(d[[paste0("p_", y)]], na.rm = TRUE),
              per_1pct_net_edges = mean(perE, na.rm = TRUE), per_1pct_net_between = mean(perB, na.rm = TRUE),
              per_1pct_edits = mean(perEd, na.rm = TRUE))
-})))) 
+}))))
 write.csv(bk, file.path(outdir, "dose_response_by_kind.csv"), row.names = FALSE)
 
 ## ---- regressions over the 30 networks -----------------------------------------------------------------------
@@ -123,37 +132,56 @@ mod <- do.call(rbind, lapply(names(ALL), function(y) {
 }))
 write.csv(mod, file.path(outdir, "dose_response_models.csv"), row.names = FALSE)
 
+## per kind: outcome change against the percent of the original edges EDITED (always >= 0), over all doses and replicates
+## slope = change per 1 % of edges edited; r, p = correlation; p_curv = F-test of a quadratic term against the straight line
+KS <- do.call(rbind, lapply(names(ALL), function(y) do.call(rbind, lapply(c("lower", "higher", "dmatch"), function(k) {
+  d <- NEW[NEW$kind == k, ]; d$dy <- d[[paste0("d_", y)]]; d <- d[is.finite(d$dy), ]
+  if (length(unique(d$k)) < 3 || nrow(d) < 6 || sd(d$dy) < 1e-12) return(NULL)
+  m1 <- lm(dy ~ pct_edit_E, d); co <- suppressWarnings(summary(m1)$coefficients); ci <- confint(m1)
+  m2 <- lm(dy ~ pct_edit_E + I(pct_edit_E^2), d)
+  data.frame(outcome = y, kind = k, n = nrow(d), n_doses = length(unique(d$k)),
+             slope_per_1pct_edited = co[2, 1], ci_lo = ci[2, 1], ci_hi = ci[2, 2], p = co[2, 4],
+             r = cor(d$pct_edit_E, d$dy), p_curvature = suppressWarnings(anova(m1, m2)[2, "Pr(>F)"]))
+}))))
+if (!is.null(KS)) { KS$p_holm <- p.adjust(KS$p, "holm"); write.csv(KS, file.path(outdir, "dose_response_kind_slopes.csv"), row.names = FALSE) }
+
 ## ---- additivity (paired) ------------------------------------------------------------------------------------------
-reps <- sort(unique(NEW$rep))
-add <- do.call(rbind, lapply(names(ALL), function(y) {
-  r <- sapply(reps, function(i) { g <- function(k) NEW[NEW$kind == k & NEW$rep == i, y]
-    if (any(sapply(c("lower", "higher", "dmatch"), function(k) length(g(k)) != 1))) return(NA_real_)
-    g("dmatch") - g("lower") - g("higher") + o[[y]] })
+## residual for every (dose k, replicate r) where all three kinds exist
+resid_tab <- do.call(rbind, lapply(names(ALL), function(y) do.call(rbind, lapply(sort(unique(NEW$k)), function(kk) do.call(rbind, lapply(sort(unique(NEW$rep)), function(i) {
+  g <- function(kind) NEW[NEW$kind == kind & NEW$k == kk & NEW$rep == i, y]
+  if (any(sapply(c("lower", "higher", "dmatch"), function(kd) length(g(kd)) != 1))) return(NULL)
+  data.frame(outcome = y, k = kk, rep = i, resid = g("dmatch") - g("lower") - g("higher") + o[[y]])
+}))))))
+summ_res <- function(r, lab_k, y) {
   r <- r[is.finite(r)]; if (length(r) < 3) return(NULL)
   ci <- tci(r); pv <- if (sd(r) > 1e-12) t.test(r)$p.value else NA_real_
-  data.frame(outcome = y, n_pairs = length(r), mean_residual = mean(r), ci_lo = ci[1], ci_hi = ci[2], p = pv,
-             effect_lower = mean(NEW[NEW$kind == "lower", paste0("d_", y)]), effect_higher = mean(NEW[NEW$kind == "higher", paste0("d_", y)]),
-             effect_dmatch = mean(NEW[NEW$kind == "dmatch", paste0("d_", y)]))
+  data.frame(outcome = y, k = lab_k, n_pairs = length(r), mean_residual = mean(r), ci_lo = ci[1], ci_hi = ci[2], p = pv)
+}
+add <- do.call(rbind, lapply(names(ALL), function(y) {
+  d <- resid_tab[resid_tab$outcome == y, ]
+  per_k <- do.call(rbind, lapply(sort(unique(d$k)), function(kk) summ_res(d$resid[d$k == kk], as.character(kk), y)))
+  rbind(per_k, summ_res(d$resid, "all", y))
 }))
 write.csv(add, file.path(outdir, "additivity.csv"), row.names = FALSE)
 
 ## ---- console summary ------------------------------------------------------------------------------------------------
 fmt <- function(x, d = 3) ifelse(is.finite(x), formatC(x, format = "f", digits = d), "")
-cat("\nCHANGE vs the original (mean over the networks of a kind), phenotypic outcomes:\n")
+cat("\nCHANGE vs the original (mean over the replicates of a kind and dose), phenotypic outcomes:\n")
 s <- bk[bk$outcome %in% names(PHENO), ]
-print(data.frame(outcome = PHENO[s$outcome], kind = s$kind, mean_change = fmt(s$mean_change, 4), ci = sprintf("[%s, %s]", fmt(s$ci_lo, 4), fmt(s$ci_hi, 4)),
+print(data.frame(outcome = PHENO[s$outcome], kind = s$kind, k = s$k, mean_change = fmt(s$mean_change, 4), ci = sprintf("[%s, %s]", fmt(s$ci_lo, 4), fmt(s$ci_hi, 4)),
                  pct_change = fmt(s$mean_pct_change, 1), per_1pct_net_edges = fmt(s$per_1pct_net_edges, 4), per_1pct_edits = fmt(s$per_1pct_edits, 4)), row.names = FALSE)
-cat("\nADDITIVITY of removing and adding (0 = independent effects):\n")
-a <- add[add$outcome %in% names(PHENO), ]
-print(data.frame(outcome = PHENO[a$outcome], residual = fmt(a$mean_residual, 4), ci = sprintf("[%s, %s]", fmt(a$ci_lo, 4), fmt(a$ci_hi, 4)), p = fmt(a$p, 3)), row.names = FALSE)
+cat("\nADDITIVITY of removing and adding, pooled over doses (0 = independent effects; per-dose rows are in additivity.csv):\n")
+a <- add[add$outcome %in% names(PHENO) & add$k == "all", ]
+print(data.frame(outcome = PHENO[a$outcome], n_pairs = a$n_pairs, residual = fmt(a$mean_residual, 4), ci = sprintf("[%s, %s]", fmt(a$ci_lo, 4), fmt(a$ci_hi, 4)), p = fmt(a$p, 3)), row.names = FALSE)
 
 ## ---- significance: does each kind move the outcome away from the original? ---------------------------------------------
 ## One-sample t-test of the change (network - original) against 0 over the networks of a kind, Holm-adjusted across all
-## outcome x kind tests drawn in the figure. CAUTION: the original is ONE run, so its own simulation noise is treated as
+## outcome x kind x dose tests (written to the CSV only). CAUTION: the original is ONE run, so its own simulation noise is treated as
 ## zero here; the stars are therefore optimistic. The slope p-value (model A) tests the net-edge-change trend over all networks.
-TT <- do.call(rbind, lapply(names(PHENO), function(y) do.call(rbind, lapply(c("lower", "higher", "dmatch"), function(k) {
-  dy <- NEW[NEW$kind == k, paste0("d_", y)]; dy <- dy[is.finite(dy)]
-  data.frame(outcome = y, kind = k, n = length(dy), mean_change = mean(dy),
+TT <- do.call(rbind, lapply(names(PHENO), function(y) do.call(rbind, lapply(seq_len(nrow(combos)), function(ci) {
+  k <- combos$kind[ci]; kk <- combos$k[ci]
+  dy <- NEW[NEW$kind == k & NEW$k == kk, paste0("d_", y)]; dy <- dy[is.finite(dy)]
+  data.frame(outcome = y, kind = k, k = kk, n = length(dy), mean_change = mean(dy),
              p = if (length(dy) > 2 && sd(dy) > 1e-12) t.test(dy, mu = 0)$p.value else NA_real_)
 }))))
 TT$p_holm <- p.adjust(TT$p, method = "holm")
@@ -161,7 +189,7 @@ stars <- function(p) ifelse(!is.finite(p), "", ifelse(p < 0.001, "***", ifelse(p
 TT$stars <- stars(TT$p_holm)
 write.csv(TT, file.path(outdir, "dose_response_tests.csv"), row.names = FALSE)
 cat("\nSIGNIFICANCE of the change from the original (Holm-adjusted over", sum(is.finite(TT$p)), "tests):\n")
-print(data.frame(outcome = PHENO[TT$outcome], kind = TT$kind, mean_change = fmt(TT$mean_change, 4),
+print(data.frame(outcome = PHENO[TT$outcome], kind = TT$kind, k = TT$k, mean_change = fmt(TT$mean_change, 4),
                  p = fmt(TT$p, 4), p_holm = fmt(TT$p_holm, 4), sig = TT$stars), row.names = FALSE)
 ## CORRELATION of the outcome change with the net edge change, over all networks (the line drawn in each panel).
 CORMETHOD <- "pearson"                       # or "spearman"; both are written to the CSV
@@ -176,6 +204,12 @@ write.csv(CT, file.path(outdir, "dose_response_correlations.csv"), row.names = F
 cat("\nCORRELATION of the outcome change with the net edge change (n =", nrow(NEW), "networks):\n")
 print(data.frame(outcome = PHENO[CT$outcome], r = fmt(CT$r, 3), p = fmt(CT$p, 4), p_holm = fmt(CT$p_holm, 4),
                  spearman_rho = fmt(CT$rho, 3), p_rho = fmt(CT$p_rho, 4)), row.names = FALSE)
+if (!is.null(KS)) {
+  cat("\nPER KIND: change per 1 % of the original edges edited, correlation, and curvature test (phenotypic outcomes):\n")
+  q <- KS[KS$outcome %in% names(PHENO), ]
+  print(data.frame(outcome = PHENO[q$outcome], kind = q$kind, doses = q$n_doses, slope = fmt(q$slope_per_1pct_edited, 4),
+                   ci = sprintf("[%s, %s]", fmt(q$ci_lo, 4), fmt(q$ci_hi, 4)), r = fmt(q$r, 2), p = fmt(q$p, 4), p_curv = fmt(q$p_curvature, 3)), row.names = FALSE)
+}
 sl <- mod[mod$model == "A: net % of edges", c("outcome", "p")]
 
 ## ---- figures -------------------------------------------------------------------------------------------------------------
@@ -186,47 +220,78 @@ theme_d <- function() theme_minimal(base_size = 10) + theme(plot.title = element
   legend.position = "top", panel.grid.minor = element_blank(), strip.text = element_text(size = 8.5),
   plot.background = element_rect(fill = "white", colour = NA))
 L <- do.call(rbind, lapply(names(PHENO), function(y) data.frame(network = NEW$network, kind = factor(KL[NEW$kind], levels = unname(KL)),
-      x = NEW$pct_net_E, dy = NEW[[paste0("d_", y)]], outcome = factor(PHENO[[y]], levels = unname(PHENO)))))
-M2 <- aggregate(cbind(x, dy) ~ kind + outcome, L, mean); S2 <- aggregate(dy ~ kind + outcome, L, sd); M2$sd <- S2$dy
-kcode <- setNames(names(KL), unname(KL)); ocode <- setNames(names(PHENO), unname(PHENO))
-M2$star <- TT$stars[match(paste(ocode[as.character(M2$outcome)], kcode[as.character(M2$kind)]), paste(TT$outcome, TT$kind))]
+      k = NEW$k, x = NEW$pct_net_E, ex = NEW$pct_edit_E, dy = NEW[[paste0("d_", y)]], outcome = factor(PHENO[[y]], levels = unname(PHENO)))))
+M2 <- aggregate(cbind(x, ex, dy) ~ kind + outcome + k, L, mean); S2 <- aggregate(dy ~ kind + outcome + k, L, sd); M2$sd <- S2$dy
 use_r <- if (CORMETHOD == "spearman") CT$rho else CT$r; use_p <- if (CORMETHOD == "spearman") CT$p_rho else CT$p
 CL <- data.frame(outcome = factor(PHENO[CT$outcome], levels = unname(PHENO)),
                  lab = ifelse(is.finite(use_r), sprintf("%s = %+.2f,  p %s %s", if (CORMETHOD == "spearman") "rho" else "r", use_r,
                               ifelse(use_p < 0.001, "< 0.001", sprintf("= %.3f", use_p)),
                               ifelse(use_p < 0.001, "***", ifelse(use_p < 0.01, "**", ifelse(use_p < 0.05, "*", "")))), "r = n/a"))
-single_dose <- length(unique(L$x)) <= 3
+single_dose <- length(unique(NEW$k)) <= 1
 P1 <- ggplot(L, aes(x, dy)) +
   geom_hline(yintercept = 0, colour = "grey60", linewidth = 0.4) +
   geom_vline(xintercept = 0, colour = "grey60", linewidth = 0.4) +
   geom_smooth(method = "lm", se = FALSE, colour = "grey30", linewidth = 0.6, formula = y ~ x) +
   geom_point(aes(colour = kind), size = 1.8, alpha = 0.7) +
-  geom_pointrange(data = M2, aes(y = dy, ymin = dy - sd, ymax = dy + sd, colour = kind), size = 0.7, linewidth = 0.9, shape = 18) +
+  geom_line(data = M2[M2$kind != KL[["dmatch"]], ], aes(y = dy, colour = kind, group = kind), linewidth = 0.7) +
+  geom_pointrange(data = M2, aes(y = dy, ymin = dy - sd, ymax = dy + sd, colour = kind), size = 0.55, linewidth = 0.6, shape = 18) +
   geom_text(data = CL, aes(x = -Inf, y = Inf, label = lab), hjust = -0.06, vjust = 1.5, size = 3.0, fontface = "bold", colour = "grey15", inherit.aes = FALSE) +
   facet_wrap(~outcome, scales = "free_y", nrow = 2, labeller = label_wrap_gen(26)) +
   scale_x_continuous(sec.axis = sec_axis(~ . * E0 / N2, name = "net edge change, % of N^2")) +
   scale_colour_manual(values = setNames(unname(KC), unname(KL)), name = NULL) +
   scale_y_continuous(expand = expansion(mult = c(0.08, 0.16))) +
   labs(title = "Change in the landscape against the net change in edge count",
-       subtitle = sprintf("one point per network; diamonds = kind mean +/- sd; line = least-squares fit; label = %s correlation over all %d networks (two-sided p; * p<0.05, ** p<0.01, *** p<0.001)", CORMETHOD, nrow(NEW)),
+       subtitle = sprintf("one point per network; diamonds = mean +/- sd per kind and dose (the density-matched ones all sit at 0 net change); line = least-squares fit; label = %s correlation over all %d networks (two-sided p; * p<0.05, ** p<0.01, *** p<0.001)", CORMETHOD, nrow(NEW)),
        x = "net edge change, % of the original network's edges", y = "change relative to the original network",
        caption = paste(strwrap(sprintf("Original: %d edges, %d between modules, N = %d nodes. %s", E0, B0, N,
          if (single_dose) "Each kind has a single dose (all networks have the same number of edits), so the line connects three dose levels and cannot show whether the response is linear. With three dose levels the correlation mostly reflects the three kind means. p-values are unadjusted (Holm-adjusted values are in dose_response_correlations.csv)." else
-         "Several edit sizes are present, so the line shows the dose-response."), 150), collapse = "\n")) + theme_d()
+         "Several edit sizes are present: the removal and addition curves show the dose-response (density-matched networks have zero net change, so their dose is shown in the second figure). p-values are unadjusted (Holm-adjusted values are in dose_response_correlations.csv)."), 150), collapse = "\n")) + theme_d()
 ncolP <- ceiling(length(PHENO) / 2)
 ggsave(file.path(outdir, "dose_response.png"), P1, width = 3.5 * ncolP + 1, height = 7.4, dpi = 250, bg = "white")
 
+## ---- figure 2: change against the NUMBER of edits, per kind ----------------------------------------------------------------
+if (!single_dose) {
+  Ln <- L; Ln$kind <- factor(Ln$kind, levels = unname(KL))
+  KSl <- if (is.null(KS)) NULL else KS[KS$outcome %in% names(PHENO), ]
+  if (!is.null(KSl)) {
+    KSl$outcome <- factor(PHENO[KSl$outcome], levels = unname(PHENO)); KSl$kind <- factor(KL[KSl$kind], levels = unname(KL))
+    KSl$vj <- 1.4 + 1.5 * (as.integer(KSl$kind) - 1)
+    KSl$lab <- sprintf("%s: r = %+.2f, p %s%s", c(lower = "remove", higher = "add", dmatch = "dmatch")[as.character(names(KL)[as.integer(KSl$kind)])], KSl$r,
+                       ifelse(KSl$p < 0.001, "< 0.001", sprintf("= %.3f", KSl$p)),
+                       ifelse(KSl$p_curvature < 0.05 & is.finite(KSl$p_curvature), "  (curved)", ""))
+  }
+  Mk <- M2; Mk$kind <- factor(Mk$kind, levels = unname(KL))
+  P3 <- ggplot(Ln, aes(k, dy, colour = kind)) +
+    geom_hline(yintercept = 0, colour = "grey60", linewidth = 0.4) +
+    geom_point(alpha = 0.3, size = 1.1, position = position_jitter(width = 0.15, height = 0, seed = 1)) +
+    geom_errorbar(data = Mk, aes(y = dy, ymin = dy - sd, ymax = dy + sd), width = 0.35, linewidth = 0.45) +
+    geom_line(data = Mk, aes(y = dy), linewidth = 0.8) + geom_point(data = Mk, aes(y = dy), size = 2) +
+    facet_wrap(~outcome, scales = "free_y", nrow = 2, labeller = label_wrap_gen(26)) +
+    scale_x_continuous(breaks = sort(unique(NEW$k)), sec.axis = sec_axis(~ . * 100 / E0, name = "edits, % of the original network's edges")) +
+    scale_y_continuous(expand = expansion(mult = c(0.08, 0.40))) +
+    scale_colour_manual(values = setNames(unname(KC), unname(KL)), name = NULL) +
+    labs(title = "Change in the landscape against the number of edits",
+         subtitle = sprintf("lines = mean +/- sd over the replicates at each dose; faint points = single networks; labels = correlation of the change with the %% of edges edited, over all doses and replicates of a kind; '(curved)' = a quadratic term improves the fit (p < 0.05)"),
+         x = "number of edges edited", y = "change relative to the original network",
+         caption = paste(strwrap(sprintf("Original: %d edges, %d between modules, N = %d nodes. Density-matched networks remove and add k edges each, so they edit 2k edges in total at net change 0. Correlation p-values are unadjusted (Holm-adjusted values in dose_response_kind_slopes.csv).", E0, B0, N), 150), collapse = "\n")) + theme_d()
+  if (!is.null(KSl)) P3 <- P3 + geom_text(data = KSl, aes(x = -Inf, y = Inf, label = lab, colour = kind, vjust = vj), hjust = -0.04, size = 2.5, fontface = "bold", inherit.aes = FALSE, show.legend = FALSE)
+  ggsave(file.path(outdir, "dose_response_vs_edits.png"), P3, width = 3.8 * ncolP + 1, height = 7.8, dpi = 250, bg = "white")
+}
+
+## ---- figure 3: additivity at every dose -------------------------------------------------------------------------------------
 if (nrow(add)) {
-  AD <- add[add$outcome %in% names(PHENO), ]; AD$lab <- factor(PHENO[AD$outcome], levels = unname(PHENO))
+  AD <- add[add$outcome %in% names(PHENO), ]
+  AD$lab <- factor(PHENO[AD$outcome], levels = unname(PHENO))
+  AD$kf <- factor(AD$k, levels = rev(c(as.character(sort(unique(NEW$k))), "all")), labels = rev(c(paste0("k = ", sort(unique(NEW$k))), "all doses")))
   AD$z <- ifelse(is.finite(AD$p) & AD$p < 0.05, "p < 0.05", "p >= 0.05 / n.a.")
-  P2 <- ggplot(AD, aes(mean_residual, lab, colour = z)) +
+  P2 <- ggplot(AD, aes(mean_residual, kf, colour = z)) +
     geom_vline(xintercept = 0, linetype = "dashed", colour = "grey45") +
-    geom_pointrange(aes(xmin = ci_lo, xmax = ci_hi), size = 0.6) +
-    facet_wrap(~lab, scales = "free", ncol = 1, strip.position = "left") +
+    geom_pointrange(aes(xmin = ci_lo, xmax = ci_hi), size = 0.4, linewidth = 0.5) +
+    facet_wrap(~lab, scales = "free_x", ncol = 2, labeller = label_wrap_gen(30)) +
     scale_colour_manual(values = c("p < 0.05" = "#e34948", "p >= 0.05 / n.a." = "grey35"), name = NULL) +
-    labs(title = "Are removing and adding edges additive?", subtitle = "paired residual dmatch - lower - higher + original; 0 means the two edit types act independently",
-         x = "residual (95% CI)", y = NULL, caption = "Each outcome has its own x scale. Pairs are replicate r of the three kinds, which share their edits.") +
-    theme_d() + theme(axis.text.y = element_blank(), strip.text.y.left = element_text(angle = 0, hjust = 1, size = 8))
-  ggsave(file.path(outdir, "additivity.png"), P2, width = 8, height = 1.2 + 0.85 * nrow(AD), dpi = 250, bg = "white")
+    labs(title = "Are removing and adding edges additive?", subtitle = "paired residual dmatch - lower - higher + original, per dose; 0 means the two edit types act independently",
+         x = "residual (95% CI)", y = NULL, caption = "Each outcome has its own x scale. Pairs are replicate r at dose k of the three kinds, which share their edits. 'all doses' pools every pair, but the doses of one replicate are nested (they share edits), so those pairs are not independent and the pooled interval is optimistic.") +
+    theme_d() + theme(strip.text = element_text(size = 8))
+  ggsave(file.path(outdir, "additivity.png"), P2, width = 9.5, height = 1.6 + 1.3 * ceiling(length(PHENO) / 2), dpi = 250, bg = "white")
 }
 cat(sprintf("\nfiles written to %s\n", outdir))

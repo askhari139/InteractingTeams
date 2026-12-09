@@ -1,7 +1,7 @@
 ## analyze_perturbations.R ------------------------------------------------
 ## Step 4 of the perturbation study on Comb_AS_C_E_M_RS: from the Boolean runs
 ## (<net>_finFlagFreq.csv + <net>_nodes.txt) and the topo files, compute for the
-## original and all 30 perturbed networks
+## original and every perturbed network
 ##
 ##   structure   network T_s, intra-module T_s (per module, mean, sum),
 ##               inter-module T_s (|block mean| = the pipeline's T_A->B, and the
@@ -47,23 +47,27 @@
 ## or with explicit paths:
 ##   Rscript Perturbation/analyze_perturbations.R <topo_dir> <design_dir> <allNodes.nodes> <orig.teams>
 ##
-## Outputs in Perturbation/analysis_<modules>/ :
+## Outputs in Perturbation/analysis_<modules>_<RUN_TAG>/ :
 ##   perturbation_network_level.csv   perturbation_module_level.csv
 ##   perturbation_pair_level.csv      validation_original.csv (if the Metrics tables exist)
-##   scatter_landscape_vs_structure.png  correlation_matrix.png  kinds_vs_original.png
+##   scatter_landscape_vs_structure.png  (all pairs in one grid)
+##   scatter_individual/<outcome>_vs_<structure>.png  (the same pairs, one file each)
+##   correlation_matrix.png  kinds_vs_original.png
 ## -------------------------------------------------------------------------
 suppressMessages({library(ggplot2); library(cowplot)})
 
 args <- commandArgs(trailingOnly = TRUE)
-topodir   <- if (length(args) >= 1) args[1] else file.path("Perturbation", "topo_AS_C_E_M_RS")
-designdir <- if (length(args) >= 2) args[2] else file.path("Perturbation", "design_AS_C_E_M_RS")
+RUN_TAG   <- "dose"      # must match generate_networks.R; "" = the plain folders of the first 10-edit run
+sfx       <- if (nzchar(RUN_TAG)) paste0("_", RUN_TAG) else ""
+topodir   <- if (length(args) >= 1) args[1] else file.path("Perturbation", paste0("topo_AS_C_E_M_RS", sfx))
+designdir <- if (length(args) >= 2) args[2] else file.path("Perturbation", paste0("design_AS_C_E_M_RS", sfx))
 nodes_f   <- if (length(args) >= 3) args[3] else "allNodes.nodes"
 teams_f   <- if (length(args) >= 4) args[4] else file.path("Five_EMT_MechSens", "Comb_AS_C_E_M_RS.teams")
 LMAX <- 10
 PCA_FILES <- Sys.glob(file.path(topodir, "*_PCA_variance.csv"))   # RACIPE output, if you have it
 mods <- c("AS", "C", "E", "M", "RS")
 tag  <- paste(mods, collapse = "_")
-outdir <- file.path("Perturbation", paste0("analysis_", tag)); dir.create(outdir, FALSE, TRUE)
+outdir <- file.path("Perturbation", paste0("analysis_", tag, sfx)); dir.create(outdir, FALSE, TRUE)
 
 PROG2MOD <- c(Apoptotic_Switch = "AS", CIP = "C", EMT = "E", Migration = "M",
               Phase_Switch = "PS", Restriction_Switch = "RS")
@@ -205,7 +209,7 @@ analyse <- function(net) {
 }
 
 res <- lapply(man$network, function(nm) { cat(" ", nm, "\n"); analyse(nm) })
-NET  <- merge(man[, c("network", "kind", "rep", "n_removed", "n_added")], do.call(rbind, lapply(res, `[[`, "net")), by = "network")
+NET  <- merge(man[, c("network", "kind", "k", "rep", "n_removed", "n_added")], do.call(rbind, lapply(res, `[[`, "net")), by = "network")
 NET  <- NET[order(match(NET$network, man$network)), ]
 MODL <- do.call(rbind, lapply(res, `[[`, "mod"))
 PAIR <- do.call(rbind, lapply(res, `[[`, "pair"))
@@ -267,24 +271,50 @@ thm <- function() theme_minimal(base_size = 10) + theme(plot.title = element_tex
   legend.position = "top", panel.grid.minor = element_blank(), strip.text = element_text(size = 7.5),
   plot.background = element_rect(fill = "white", colour = NA))
 long <- function(d) do.call(rbind, lapply(names(OUTC), function(y) do.call(rbind, lapply(names(STRUCT), function(x)
-  data.frame(network = d$network, kind_lab = d$kind_lab, x = d[[x]], y = d[[y]],
+  data.frame(network = d$network, kind_lab = d$kind_lab, k = d$k, x = d[[x]], y = d[[y]],
              xl = factor(STRUCT[[x]], levels = unname(STRUCT)), yl = factor(OUTC[[y]], levels = unname(OUTC)))))))
 Ln <- long(NEW); Lo <- long(ORIG)
 rl <- do.call(rbind, lapply(split(Ln, list(Ln$xl, Ln$yl)), function(d) if (nrow(d) > 2 && sd(d$x) > 0 && sd(d$y) > 0)
   data.frame(xl = d$xl[1], yl = d$yl[1], lab = sprintf("r = %+.2f", cor(d$x, d$y)))))
 S1 <- ggplot(Ln, aes(x, y)) +
   geom_smooth(method = "lm", se = FALSE, colour = "grey30", linewidth = 0.5, formula = y ~ x) +
-  geom_point(aes(colour = kind_lab), size = 1.6, alpha = 0.8) +
+  geom_point(aes(colour = kind_lab, size = k), alpha = 0.75) +
+  scale_size_continuous(range = c(0.8, 2.6), name = "edits k") +
   geom_point(data = Lo, shape = 18, size = 3.2, colour = "black") +
   geom_text(data = rl, aes(x = -Inf, y = Inf, label = lab), hjust = -0.1, vjust = 1.4, size = 2.5, fontface = "bold", inherit.aes = FALSE) +
   facet_grid(yl ~ xl, scales = "free", labeller = labeller(.rows = label_wrap_gen(18), .cols = label_wrap_gen(18))) +
   scale_colour_manual(values = setNames(unname(KC[-1]), unname(KL[-1])), name = NULL) +
   labs(title = sprintf("Landscape against structure across the perturbed networks of %s", ONET),
-       subtitle = "one point per network (30), black diamond = original; line = least-squares fit over the 30", x = NULL, y = NULL,
+       subtitle = sprintf("one point per network (%d), larger point = more edits; black diamond = original; line = least-squares fit over the %d", nrow(NEW), nrow(NEW)), x = NULL, y = NULL,
        caption = "P_s is the top-30% aggregate. The influence-weighted score shares its influence matrix with T_s (partly structural); the state-based score does not.") + thm()
 ggsave(file.path(outdir, "scatter_landscape_vs_structure.png"), S1, width = 3 + 2.4 * length(STRUCT), height = 1.6 + 1.9 * length(OUTC), dpi = 250, bg = "white")
 
-## correlation matrix: all 30, and each kind on its own (10 each: noisy)
+## the same scatter plots one by one: Perturbation/analysis_<modules>/scatter_individual/<outcome>_vs_<structure>.png
+sdir <- file.path(outdir, "scatter_individual"); dir.create(sdir, FALSE, TRUE)
+one_scatter <- function(x, y) {
+  d <- NEW[is.finite(NEW[[x]]) & is.finite(NEW[[y]]), ]; o <- ORIG
+  r <- if (nrow(d) > 2 && sd(d[[x]]) > 0 && sd(d[[y]]) > 0) cor(d[[x]], d[[y]]) else NA_real_
+  ggplot(d, aes(.data[[x]], .data[[y]])) +
+    geom_smooth(method = "lm", se = FALSE, colour = "grey30", linewidth = 0.6, formula = y ~ x) +
+    geom_point(aes(colour = kind_lab, size = k), alpha = 0.85) +
+    scale_size_continuous(range = c(1.4, 4), name = "edits k") +
+    geom_point(data = o, shape = 18, size = 4.2, colour = "black") +
+    annotate("text", x = -Inf, y = Inf, hjust = -0.1, vjust = 1.5, size = 3.4, fontface = "bold",
+             label = if (is.finite(r)) sprintf("r = %+.2f  (n = %d)", r, nrow(d)) else "r = n/a") +
+    scale_colour_manual(values = setNames(unname(KC[-1]), unname(KL[-1])), name = NULL) +
+    labs(title = paste(OUTC[[y]], "against", STRUCT[[x]]),
+         subtitle = sprintf("one point per network (%d); larger point = more edits; black diamond = original; line = least-squares fit", nrow(NEW)),
+         x = STRUCT[[x]], y = OUTC[[y]]) + thm() +
+    theme(plot.title = element_text(face = "bold", size = 10), axis.title = element_text(size = 9))
+}
+nsc <- 0
+for (y in names(OUTC)) for (x in names(STRUCT)) {
+  ggsave(file.path(sdir, sprintf("%s_vs_%s.png", y, x)), one_scatter(x, y), width = 6, height = 4.8, dpi = 250, bg = "white")
+  nsc <- nsc + 1
+}
+cat(sprintf("wrote %d individual scatter plots to %s\n", nsc, sdir))
+
+## correlation matrix: all perturbed networks, and each kind on its own
 subsets <- list(all = NEW, lower = NEW[NEW$kind == "lower", ], higher = NEW[NEW$kind == "higher", ], dmatch = NEW[NEW$kind == "dmatch", ])
 cm <- do.call(rbind, lapply(names(subsets), function(s) do.call(rbind, lapply(names(OUTC), function(y) do.call(rbind, lapply(names(STRUCT), function(x) {
   d <- subsets[[s]]; ok <- is.finite(d[[x]]) & is.finite(d[[y]])
@@ -298,24 +328,25 @@ CM <- ggplot(cm, aes(x, y, fill = r)) + geom_tile(colour = "white", linewidth = 
   scale_fill_gradient2(low = "#2a78d6", mid = "#f0efec", high = "#e34948", midpoint = 0, limits = c(-1, 1), na.value = "grey95", name = "Pearson r") +
   facet_wrap(~subset, nrow = 1) +
   labs(title = "Correlation of landscape with structure across the perturbed networks",
-       subtitle = "left: all 30; right: each kind on its own (10 networks: read the pattern, not single values)", x = NULL, y = NULL,
+       subtitle = sprintf("left: all %d; right: each kind on its own (%d networks each at most): read the pattern, not single values", nrow(NEW), max(table(NEW$kind))), x = NULL, y = NULL,
        caption = "Within a kind the structural range is small and basin sizes carry simulation noise, so single correlations there are weak evidence.") +
   thm() + theme(panel.grid = element_blank(), axis.text.x = element_text(angle = 40, hjust = 1, size = 7.5), axis.text.y = element_text(size = 8))
 ggsave(file.path(outdir, "correlation_matrix.png"), CM, width = 17, height = 1.6 + 0.65 * length(OUTC), dpi = 250, bg = "white")
 
 ## the three kinds against the original
-KV <- do.call(rbind, lapply(names(OUTC), function(y) data.frame(kind_lab = NET$kind_lab, v = NET[[y]], yl = factor(OUTC[[y]], levels = unname(OUTC)))))
+KV <- do.call(rbind, lapply(names(OUTC), function(y) data.frame(kind_lab = NET$kind_lab, k = NET$k, v = NET[[y]], yl = factor(OUTC[[y]], levels = unname(OUTC)))))
 ref <- KV[KV$kind_lab == KL[["orig"]], ]
 nK <- length(OUTC); colsK <- ceiling(nK / 2)
 K1 <- ggplot(KV, aes(kind_lab, v, colour = kind_lab)) +
   geom_hline(data = ref, aes(yintercept = v), linetype = "dashed", colour = "grey45", linewidth = 0.4) +
   geom_boxplot(data = KV[KV$kind_lab != KL[["orig"]], ], aes(fill = kind_lab), alpha = 0.18, outlier.shape = NA, width = 0.55, linewidth = 0.4) +
-  geom_point(position = position_jitter(width = 0.12, height = 0, seed = 1), size = 1.8) +
+  geom_point(aes(size = k), position = position_jitter(width = 0.14, height = 0, seed = 1), alpha = 0.8) +
+  scale_size_continuous(range = c(0.9, 2.8), name = "edits k") +
   facet_wrap(~yl, scales = "free_y", nrow = 2, labeller = label_wrap_gen(26)) +
   scale_x_discrete(limits = unname(KL), labels = c("original", "remove\nedges", "add\nedges", "density-\nmatched")) +
   scale_colour_manual(values = setNames(unname(KC), unname(KL)), guide = "none") + scale_fill_manual(values = setNames(unname(KC), unname(KL)), guide = "none") +
-  labs(title = "Landscape metrics of the perturbed networks against the original", subtitle = "each point is one network; dashed = original", x = NULL, y = NULL) +
-  thm() + theme(axis.text.x = element_text(size = 8), strip.text = element_text(size = 8.5), panel.spacing = unit(1.1, "lines"))
+  labs(title = "Landscape metrics of the perturbed networks against the original", subtitle = "each point is one network (larger = more edits, pooled over all doses); dashed = original", x = NULL, y = NULL) +
+  thm() + theme(axis.text.x = element_text(size = 8), strip.text = element_text(size = 8.5), panel.spacing = unit(1.1, "lines"), legend.position = "top")
 ggsave(file.path(outdir, "kinds_vs_original.png"), K1, width = 3.6 * colsK + 1, height = 7.2, dpi = 250, bg = "white")
 
 cat("\nmean (sd) by kind:\n")
